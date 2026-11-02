@@ -1,3 +1,4 @@
+local a = require'plenary.async'
 local cmp = require 'cmp'
 
 local NAME_REGEX = '\\%([^/\\\\:\\*?<>\'"`\\|]\\)'
@@ -13,6 +14,7 @@ local constants = {
 ---@field public trailing_slash boolean
 ---@field public label_trailing_slash boolean
 ---@field public get_cwd fun(): string
+---@field public max_traversed_entries number
 
 ---@type cmp_path.Option
 local defaults = {
@@ -21,6 +23,7 @@ local defaults = {
   get_cwd = function(params)
     return vim.fn.expand(('#%d:p:h'):format(params.context.bufnr))
   end,
+  max_traversed_entries = nil,
 }
 
 source.new = function()
@@ -114,8 +117,11 @@ source._dirname = function(self, params, option)
 end
 
 source._candidates = function(_, dirname, include_hidden, option, callback)
-  local fs, err = vim.loop.fs_scandir(dirname)
-  if err then
+  -- Scan directories in small batches, so that Neovim remains interactive on large directories.
+  local fs, err = (vim.uv or vim.loop).fs_opendir(dirname,
+                                               nil,
+                                               option.max_traversed_entries)
+  if not fs then
     return callback(err, nil)
   end
 
@@ -127,13 +133,13 @@ source._candidates = function(_, dirname, include_hidden, option, callback)
     end
 
     local path = dirname .. '/' .. name
-    local stat = vim.loop.fs_stat(path)
+    local _, stat = a.uv.fs_stat(path)
     local lstat = nil
     if stat then
       fs_type = stat.type
     elseif fs_type == 'link' then
       -- Broken symlink
-      lstat = vim.loop.fs_lstat(dirname)
+      _, lstat = a.uv.fs_lstat(dirname)
       if not lstat then
         return
       end
@@ -168,18 +174,26 @@ source._candidates = function(_, dirname, include_hidden, option, callback)
     table.insert(items, item)
   end
 
-  while true do
-    local name, fs_type, e = vim.loop.fs_scandir_next(fs)
-    if e then
-      return callback(fs_type, nil)
+  local function readdirs()
+    local entry_count = 0
+    while option.max_traversed_entries == nil or entry_count < option.max_traversed_entries do
+      local readdir_err, entries = a.uv.fs_readdir(fs)
+      if readdir_err then
+        return callback(err, nil)
+      end
+      if not entries then break end
+      for _, entry in pairs(entries) do
+        create_item(entry.name, entry.type)
+
+        entry_count = entry_count + 1
+        if option.max_traversed_entries and entry_count >= option.max_traversed_entries then
+          break
+        end
+      end
     end
-    if not name then
-      break
-    end
-    create_item(name, fs_type)
   end
 
-  callback(nil, items)
+  a.run(function() readdirs() end, function() callback(nil, items) end)
 end
 
 source._is_slash_comment = function(_)
@@ -198,11 +212,13 @@ source._validate_option = function(_, params)
     vim.validate('trailing_slash', option.trailing_slash, 'boolean')
     vim.validate('label_trailing_slash', option.label_trailing_slash, 'boolean')
     vim.validate('get_cwd', option.get_cwd, 'function')
+    vim.validate('max_traversed_entries', option.max_traversed_entries, 'number', true)
   else
     vim.validate({
       trailing_slash = { option.trailing_slash, 'boolean' },
       label_trailing_slash = { option.label_trailing_slash, 'boolean' },
       get_cwd = { option.get_cwd, 'function' },
+      max_traversed_entries = { option.max_traversed_entries, { 'number', 'nil' }},
     })
   end
   return option
