@@ -120,13 +120,15 @@ source._candidates = function(_, dirname, include_hidden, option, callback)
   end
 
   local items = {}
+  -- No trailing slash: `//name` is a network path on Windows, and each lookup blocks for seconds.
+  local base = dirname:gsub('/+$', '')
 
   local function create_item(name, fs_type)
     if not (include_hidden or string.sub(name, 1, 1) ~= '.') then
       return
     end
 
-    local path = dirname .. '/' .. name
+    local path = base .. '/' .. name
     local stat = vim.loop.fs_stat(path)
     local lstat = nil
     if stat then
